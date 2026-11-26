@@ -5,6 +5,7 @@ POSIX-specific functionality for stdio client operations.
 import logging
 import os
 import signal
+from contextlib import suppress
 
 import anyio
 from anyio.abc import Process
@@ -37,14 +38,19 @@ async def terminate_posix_process_tree(process: Process, timeout_seconds: float 
                 try:
                     # Check if process group still exists (signal 0 = check only)
                     os.killpg(pgid, 0)
-                    await anyio.sleep(0.1)
                 except ProcessLookupError:
                     return
+                except PermissionError:
+                    # EPERM does not prove the group is gone (macOS raises it for
+                    # a zombie leader), so keep waiting rather than falling back.
+                    pass
+                # Reading returncode reaps a zombie leader, which would otherwise
+                # keep the group alive for the full timeout.
+                _ = process.returncode
+                await anyio.sleep(0.1)
 
-        try:
+        with suppress(ProcessLookupError, PermissionError):
             os.killpg(pgid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
 
     except (ProcessLookupError, PermissionError, OSError) as e:
         logger.warning(f"Process group termination failed for PID {pid}: {e}, falling back to simple terminate")

@@ -2,6 +2,7 @@ import errno
 import gc
 import os
 import shutil
+import signal
 import sys
 import tempfile
 import textwrap
@@ -688,3 +689,78 @@ async def test_stdio_client_stdin_close_ignored():
         f"stdio_client cleanup took {elapsed:.1f} seconds for stdin-ignoring process. "
         f"Expected between 2-4 seconds (2s stdin timeout + termination time)."
     )
+
+
+def _fake_getpgid(pid: int) -> int:
+    return pid
+
+
+class _FakePosixProcess:
+    pid = 4242
+    returncode = None
+
+    def __init__(self) -> None:
+        self.terminated = False
+
+    def terminate(self) -> None:
+        self.terminated = True
+
+    def kill(self) -> None:
+        pass
+
+    async def wait(self) -> int:
+        return 0
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups only")
+async def test_posix_terminate_keeps_waiting_on_eperm_probe(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    """EPERM from the liveness probe (macOS, zombie leader) must not trigger the fallback warning."""
+    from mcp.os.posix import utilities
+
+    sent: list[int] = []
+    probes = 0
+
+    def fake_killpg(pgid: int, sig: int) -> None:
+        nonlocal probes
+        sent.append(sig)
+        if sig == 0:
+            probes += 1
+            raise PermissionError(errno.EPERM, "Operation not permitted") if probes < 3 else ProcessLookupError()
+
+    monkeypatch.setattr(utilities.os, "getpgid", _fake_getpgid)
+    monkeypatch.setattr(utilities.os, "killpg", fake_killpg)
+
+    process = _FakePosixProcess()
+    with caplog.at_level("WARNING"):
+        await utilities.terminate_posix_process_tree(process, timeout_seconds=5.0)  # type: ignore[arg-type]
+
+    assert probes == 3
+    assert not process.terminated
+    assert "Process group termination failed" not in caplog.text
+    assert sent.count(9) == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups only")
+async def test_posix_terminate_sigkill_eperm_is_suppressed(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    """If the group never disappears, SIGKILL runs and an EPERM from it is not reported as a failure."""
+    from mcp.os.posix import utilities
+
+    def fake_killpg(pgid: int, sig: int) -> None:
+        if sig != signal.SIGTERM:
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(utilities.os, "getpgid", _fake_getpgid)
+    monkeypatch.setattr(utilities.os, "killpg", fake_killpg)
+
+    process = _FakePosixProcess()
+    with caplog.at_level("WARNING"):
+        await utilities.terminate_posix_process_tree(process, timeout_seconds=0.3)  # type: ignore[arg-type]
+
+    assert not process.terminated
+    assert "Process group termination failed" not in caplog.text
